@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import io
 import json
@@ -26,15 +25,77 @@ if hasattr(sys.stderr, "reconfigure"):
 load_dotenv()
 
 # =====================================================================
+# BLUE THEME COLORS
+# =====================================================================
+
+THEME_BLUE = discord.Color.from_rgb(37, 99, 235)        # Main royal blue
+THEME_LIGHT_BLUE = discord.Color.from_rgb(56, 189, 248) # Sky blue (1-Day drops / highlights)
+THEME_ALERT = discord.Color.from_rgb(239, 68, 68)       # Security alert red
+
+# =====================================================================
+# SECURITY SETTINGS (SET THESE IN BOTHOST ENVIRONMENT VARIABLES!)
+# NEVER put your DISCORD_TOKEN or keys inside this file or GitHub.
+# =====================================================================
+
+
+def _parse_int_env(name: str) -> Optional[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"[ERROR] Environment variable {name}={raw!r} must be a numeric Discord ID!")
+        return None
+
+
+def _parse_id_set_env(name: str) -> set[int]:
+    raw = os.getenv(name, "").strip()
+    ids: set[int] = set()
+    if not raw:
+        return ids
+    for part in raw.replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.isdigit():
+            ids.add(int(part))
+        else:
+            print(f"[WARN] Ignoring invalid ID {part!r} in {name}")
+    return ids
+
+
+ALLOWED_GUILD_ID: Optional[int] = _parse_int_env("ALLOWED_GUILD_ID")
+ADMIN_USER_IDS: set[int] = _parse_id_set_env("ADMIN_USER_IDS")
+
+
+def is_allowed_guild(guild_id: Optional[int]) -> bool:
+    return ALLOWED_GUILD_ID is not None and guild_id == ALLOWED_GUILD_ID
+
+
+def is_bot_admin(user_id: int, guild_id: Optional[int]) -> bool:
+    """Only explicitly listed ADMIN_USER_IDS inside ALLOWED_GUILD_ID can run admin commands."""
+    return is_allowed_guild(guild_id) and user_id in ADMIN_USER_IDS
+
+
+def require_allowed_guild(interaction: discord.Interaction) -> bool:
+    return is_allowed_guild(interaction.guild_id)
+
+
+def require_bot_admin(interaction: discord.Interaction) -> bool:
+    return is_bot_admin(interaction.user.id, interaction.guild_id)
+
+
+# =====================================================================
 # DEFAULT CONFIGURATION & HARD ODDS SAFETY FLOORS
 # =====================================================================
 
-MIN_BASE_ODDS = 50       # Base odds can NEVER go below 1 in 50 (prevents accidental 1-in-2 wipeouts)
+MIN_BASE_ODDS = 50       # Base odds can NEVER go below 1 in 50
 MIN_EFFECTIVE_ODDS = 25  # Even during Power Hour, odds can NEVER go below 1 in 25
 
 DEFAULT_CONFIG = {
-    "odds_1day": 500,                  # 1 in 500 chance per roll
-    "odds_lifetime": 3000,             # 1 in 3,000 chance per roll
+    "odds_1day": 500,                  # 1 in 500 chance per message
+    "odds_lifetime": 3000,             # 1 in 3,000 chance per message
     "max_stock_1day": 30,              # 30 keys stock cap for 1-Day
     "max_stock_lifetime": 15,          # 15 keys stock cap for Lifetime
     "roll_cooldown_seconds": 0,        # 0s = disabled (uses Discord channel slowmode)
@@ -43,15 +104,6 @@ DEFAULT_CONFIG = {
     "oneday_user_cooldown_hours": 24,  # 24h before same user can win another 1-Day key
     "show_remaining_stock_publicly": True,
     "log_channel_id": None,
-    # Voice Channel (VC) Drop Settings
-    "vc_enabled": True,                # Roll for keys while hanging out in VC
-    "vc_odds_1day": 250,               # 1 in 250 per minute in VC
-    "vc_odds_lifetime": 500,           # 1 in 500 per minute in VC
-    "vc_interval_seconds": 60,         # 1 roll every 60 seconds in VC
-    "vc_min_members": 2,               # At least 2 real people in same VC
-    "vc_ignore_deafened": False,       # Muted/deafened allowed when >= 2 real people are in VC
-    "vc_ignore_muted": False,          # User can be muted in VC
-    "vc_announce_channel_id": None,    # Optional text channel (e.g. #general) for VC drop alerts
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -87,12 +139,12 @@ SEED_LIFETIME_PATH = os.path.join(BASE_DIR, "keys_lifetime.txt")
 
 
 # =====================================================================
-# SQLITE PERSISTENCE LAYER (FAST PERSISTENT CONNECTION)
+# SQLITE PERSISTENCE LAYER
 # =====================================================================
 
 
 class PirateDatabase:
-    """Fast SQLite persistence layer safe for Docker network/bind volumes."""
+    """SQLite persistence layer safe for Docker/Bothost volumes."""
 
     def __init__(self, db_path: str = DB_PATH, config_path: str = CONFIG_PATH) -> None:
         self.db_path = db_path
@@ -138,7 +190,6 @@ class PirateDatabase:
                 user_id INTEGER PRIMARY KEY,
                 username TEXT NOT NULL,
                 total_rolls INTEGER NOT NULL DEFAULT 0,
-                vc_rolls INTEGER NOT NULL DEFAULT 0,
                 last_roll_at REAL NOT NULL DEFAULT 0,
                 oneday_wins INTEGER NOT NULL DEFAULT 0,
                 lifetime_wins INTEGER NOT NULL DEFAULT 0,
@@ -151,10 +202,6 @@ class PirateDatabase:
             );
             """
         )
-        # Seamless migration for existing databases created before VC drops were added
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
-        if "vc_rolls" not in cols:
-            self._conn.execute("ALTER TABLE users ADD COLUMN vc_rolls INTEGER NOT NULL DEFAULT 0;")
 
     def _seed_default_settings(self) -> None:
         merged = dict(DEFAULT_CONFIG)
@@ -182,23 +229,12 @@ class PirateDatabase:
             self._conn.execute("ROLLBACK")
             raise
 
-        if not self.get_setting("vc_v2_migrated", False):
-            self.set_setting("vc_odds_1day", 250)
-            self.set_setting("vc_odds_lifetime", 500)
-            self.set_setting("vc_min_members", 2)
-            self.set_setting("vc_ignore_muted", False)
-            self.set_setting("vc_ignore_deafened", False)
-            self.set_setting("vc_v2_migrated", True)
-
         self._sanitize_odds_settings()
 
     def _sanitize_odds_settings(self) -> None:
-        """Auto-heals any dangerously low (< 50, e.g. 1-in-2) odds or stale Power Hour state in SQLite."""
         safe_defaults = {
             "odds_1day": 500,
             "odds_lifetime": 3000,
-            "vc_odds_1day": 250,
-            "vc_odds_lifetime": 500,
         }
         for key, fallback in safe_defaults.items():
             raw_val = self.get_setting(key, fallback)
@@ -211,8 +247,6 @@ class PirateDatabase:
                     f"[SAFETY] Healing unsafe setting {key}={raw_val!r} (< {MIN_BASE_ODDS}) -> restored to {fallback}!"
                 )
                 self.set_setting(key, fallback)
-
-        # Ensure expired or invalid Power Hour multiplier is cleanly reset to 1.0
         self.get_active_multiplier()
 
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -263,13 +297,8 @@ class PirateDatabase:
 
     def get_stock_counts(self) -> dict[str, dict[str, int]]:
         rows = self._conn.execute(
-            """
-            SELECT tier, status, COUNT(*) as cnt
-            FROM keys
-            GROUP BY tier, status
-            """
+            "SELECT tier, status, COUNT(*) as cnt FROM keys GROUP BY tier, status"
         ).fetchall()
-
         stats = {
             "1day": {"available": 0, "claimed": 0, "cap": int(self.get_setting("max_stock_1day", 30))},
             "lifetime": {
@@ -347,8 +376,7 @@ class PirateDatabase:
 
         header = [
             f"# {label} KEY DROP FILE",
-            "# Paste keys/messages below (1 per line) and restart the bot to load them,",
-            "# OR use /addkeys and /addsharedkey directly inside Discord!",
+            "# WARNING: Never upload key files to a public GitHub repo! Use /addkeys inside Discord instead.",
             f"# Last startup imported {added} key(s) into pirate_bot.db.",
             "",
         ]
@@ -410,10 +438,7 @@ class PirateDatabase:
             row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
             if row is None:
                 self._conn.execute(
-                    """
-                    INSERT INTO users (user_id, username, total_rolls, vc_rolls, last_roll_at)
-                    VALUES (?, ?, 1, 0, ?)
-                    """,
+                    "INSERT INTO users (user_id, username, total_rolls, last_roll_at) VALUES (?, ?, 1, ?)",
                     (user_id, username, now),
                 )
                 new_row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
@@ -425,45 +450,12 @@ class PirateDatabase:
                 return False, dict(row)
 
             self._conn.execute(
-                """
-                UPDATE users
-                SET username = ?, total_rolls = total_rolls + 1, last_roll_at = ?
-                WHERE user_id = ?
-                """,
+                "UPDATE users SET username = ?, total_rolls = total_rolls + 1, last_roll_at = ? WHERE user_id = ?",
                 (username, now, user_id),
             )
             updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
             self._conn.execute("COMMIT")
             return True, dict(updated)
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-
-    def record_vc_roll(self, user_id: int, username: str) -> dict[str, Any]:
-        """Records a Voice Channel roll without interfering with message cooldown."""
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            if row is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO users (user_id, username, total_rolls, vc_rolls, last_roll_at)
-                    VALUES (?, ?, 1, 1, 0)
-                    """,
-                    (user_id, username),
-                )
-            else:
-                self._conn.execute(
-                    """
-                    UPDATE users
-                    SET username = ?, total_rolls = total_rolls + 1, vc_rolls = vc_rolls + 1
-                    WHERE user_id = ?
-                    """,
-                    (username, user_id),
-                )
-            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            self._conn.execute("COMMIT")
-            return dict(updated)
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
@@ -548,22 +540,12 @@ class PirateDatabase:
 
             if tier == "lifetime":
                 self._conn.execute(
-                    """
-                    UPDATE users
-                    SET lifetime_wins = lifetime_wins + 1,
-                        last_lifetime_win_at = ?
-                    WHERE user_id = ?
-                    """,
+                    "UPDATE users SET lifetime_wins = lifetime_wins + 1, last_lifetime_win_at = ? WHERE user_id = ?",
                     (now, user_id),
                 )
             else:
                 self._conn.execute(
-                    """
-                    UPDATE users
-                    SET oneday_wins = oneday_wins + 1,
-                        last_oneday_win_at = ?
-                    WHERE user_id = ?
-                    """,
+                    "UPDATE users SET oneday_wins = oneday_wins + 1, last_oneday_win_at = ? WHERE user_id = ?",
                     (now, user_id),
                 )
 
@@ -599,7 +581,6 @@ class PirateDatabase:
             return {
                 "user_id": user_id,
                 "total_rolls": 0,
-                "vc_rolls": 0,
                 "oneday_wins": 0,
                 "lifetime_wins": 0,
             }
@@ -657,10 +638,8 @@ class PirateDatabase:
             cur = self._conn.execute(
                 """
                 UPDATE users
-                SET oneday_wins = 0,
-                    lifetime_wins = 0,
-                    last_oneday_win_at = 0,
-                    last_lifetime_win_at = 0
+                SET oneday_wins = 0, lifetime_wins = 0,
+                    last_oneday_win_at = 0, last_lifetime_win_at = 0
                 WHERE user_id = ?
                 """,
                 (user_id,),
@@ -669,10 +648,8 @@ class PirateDatabase:
         cur = self._conn.execute(
             """
             UPDATE users
-            SET oneday_wins = 0,
-                lifetime_wins = 0,
-                last_oneday_win_at = 0,
-                last_lifetime_win_at = 0
+            SET oneday_wins = 0, lifetime_wins = 0,
+                last_oneday_win_at = 0, last_lifetime_win_at = 0
             """
         )
         return cur.rowcount
@@ -704,15 +681,10 @@ class PirateDatabase:
         self.set_setting("power_hour_ends_at", ends_at)
         return ends_at
 
-    def get_effective_odds(self, source: Literal["chat", "vc"] = "chat") -> tuple[int, int, float, float]:
-        """Returns (effective_1day_odds, effective_lifetime_odds, active_multiplier, ends_at) with hard safety floors."""
+    def get_effective_odds(self) -> tuple[int, int, float, float]:
         mult, ends_at = self.get_active_multiplier()
-        if source == "vc":
-            base_1d = max(MIN_BASE_ODDS, int(self.get_setting("vc_odds_1day", 250)))
-            base_lt = max(MIN_BASE_ODDS, int(self.get_setting("vc_odds_lifetime", 500)))
-        else:
-            base_1d = max(MIN_BASE_ODDS, int(self.get_setting("odds_1day", 500)))
-            base_lt = max(MIN_BASE_ODDS, int(self.get_setting("odds_lifetime", 3000)))
+        base_1d = max(MIN_BASE_ODDS, int(self.get_setting("odds_1day", 500)))
+        base_lt = max(MIN_BASE_ODDS, int(self.get_setting("odds_lifetime", 3000)))
 
         if mult <= 1.0:
             return base_1d, base_lt, 1.0, 0.0
@@ -726,29 +698,26 @@ db = PirateDatabase()
 
 
 # =====================================================================
-# DISCORD BOT & UI COMPONENTS
+# HELPERS & AUDIT LOGGING
 # =====================================================================
 
 
 def format_tier_name(tier: str) -> str:
-    if tier == "lifetime":
-        return "🏴‍☠️ LIFETIME PIRATE TOKEN"
-    return "🗝️ 1-Day Script Key"
+    return "🏴☠️ LIFETIME PIRATE TOKEN" if tier == "lifetime" else "🗝️ 1-Day Script Key"
 
 
-def build_private_key_embed(tier: str, key_text: str, source: str = "chat") -> discord.Embed:
+def build_private_key_embed(tier: str, key_text: str) -> discord.Embed:
     is_lifetime = tier == "lifetime"
-    via_txt = "hanging out in Voice Chat" if source == "vc" else "chatting"
     title = (
-        "🏴‍☠️ PIRATE TOKEN UNLOCKED — LIFETIME KEY!"
+        "🏴☠️ PIRATE TOKEN UNLOCKED — LIFETIME KEY!"
         if is_lifetime
         else "🗝️ TREASURE CHEST UNLOCKED — 1-DAY KEY!"
     )
-    color = discord.Color.gold() if is_lifetime else discord.Color.teal()
+    color = THEME_BLUE if is_lifetime else THEME_LIGHT_BLUE
     desc = (
-        f"Congratulations! You hit the ultra-rare **Lifetime Pirate Token** drop just by {via_txt}!\n\n"
+        "Congratulations! You hit the ultra-rare **Lifetime Pirate Token** drop just by chatting!\n\n"
         if is_lifetime
-        else f"Nice! You pulled a **1-Day Script Key** drop from {via_txt}!\n\n"
+        else "Nice! You pulled a **1-Day Script Key** drop from chatting!\n\n"
     )
     desc += f"**Your Key / Reward:**\n```\n{key_text}\n```\n*Keep this private — do not share it in public chat!*"
 
@@ -757,17 +726,48 @@ def build_private_key_embed(tier: str, key_text: str, source: str = "chat") -> d
     return embed
 
 
+async def send_audit_log(
+    guild: Optional[discord.Guild],
+    title: str,
+    details: str,
+    color: discord.Color = THEME_BLUE,
+) -> None:
+    print(f"[AUDIT] {title} | {details}")
+    if guild is None or not is_allowed_guild(guild.id):
+        return
+    log_channel_id = db.get_setting("log_channel_id", None)
+    if not log_channel_id:
+        return
+    log_ch = guild.get_channel(int(log_channel_id))
+    if isinstance(log_ch, discord.TextChannel):
+        embed = discord.Embed(
+            title=title,
+            description=details[:4000],
+            color=color,
+            timestamp=discord.utils.utcnow(),
+        )
+        try:
+            await log_ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+
+# =====================================================================
+# DISCORD UI COMPONENTS
+# =====================================================================
+
+
 class ClaimKeyButton(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"pirate_claim:(?P<key_id>[0-9]+)",
 ):
-    """Persistent button allowing the drop winner (or Server Admins) to view the key privately."""
+    """Persistent button allowing the drop winner (or listed Bot Admins) to view the key privately."""
 
     def __init__(self, key_id: int) -> None:
         super().__init__(
             discord.ui.Button(
                 label="🔒 Claim / View Your Key",
-                style=discord.ButtonStyle.success,
+                style=discord.ButtonStyle.primary,
                 custom_id=f"pirate_claim:{key_id}",
             )
         )
@@ -785,25 +785,27 @@ class ClaimKeyButton(
 
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+
+        if not is_allowed_guild(interaction.guild_id):
+            await interaction.followup.send("⛔ This bot is locked to its home server.", ephemeral=True)
+            return
+
         record = db.get_key_by_id(self.key_id)
         if not record or record.get("status") != "claimed":
             await interaction.followup.send("⚠️ Could not find this key record.", ephemeral=True)
             return
 
         winner_id = int(record["claimed_by_id"])
-        is_admin = (
-            isinstance(interaction.user, discord.Member)
-            and interaction.user.guild_permissions.administrator
-        )
+        admin_ok = is_bot_admin(interaction.user.id, interaction.guild_id)
 
-        if interaction.user.id != winner_id and not is_admin:
+        if interaction.user.id != winner_id and not admin_ok:
             await interaction.followup.send(
-                f"🏴‍☠️ Hands off, matey! This treasure belongs to <@{winner_id}> — keep chatting or hanging in VC to find your own!",
+                f"🏴☠️ Hands off, matey! This treasure belongs to <@{winner_id}> — keep chatting to find your own!",
                 ephemeral=True,
             )
             return
 
-        if interaction.user.id != winner_id and is_admin:
+        if interaction.user.id != winner_id and admin_ok:
             ts = int(record.get("claimed_at") or 0)
             adm_embed = discord.Embed(
                 title=f"🛠️ Admin Key Inspector — {format_tier_name(record['tier'])}",
@@ -812,7 +814,7 @@ class ClaimKeyButton(
                     f"**Claimed:** <t:{ts}:R>\n"
                     f"**Key Delivered:**\n```\n{record['key_text']}\n```"
                 )[:4090],
-                color=discord.Color.gold(),
+                color=THEME_BLUE,
             )
             await interaction.followup.send(embed=adm_embed, ephemeral=True)
             return
@@ -840,9 +842,21 @@ class AddKeysModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+        if not is_bot_admin(interaction.user.id, interaction.guild_id):
+            print(f"[SECURITY] Blocked AddKeysModal submit from {interaction.user} ({interaction.user.id})")
+            await interaction.followup.send("⛔ You do not have permission to add keys.", ephemeral=True)
+            return
+
         lines = [line.strip() for line in self.keys_input.value.splitlines() if line.strip()]
         added, skipped = db.add_keys(self.tier, lines, enforce_cap=not self.ignore_cap)
         stock = db.get_stock_counts()[self.tier]
+
+        await send_audit_log(
+            interaction.guild,
+            "🛠️ Admin Action: /addkeys",
+            f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+            f"Tier: `{self.tier}` | Added: `{added}` | Skipped: `{skipped}`",
+        )
 
         msg = (
             f"✅ Added **{added}** key(s) to **{format_tier_name(self.tier)}**!\n"
@@ -856,17 +870,19 @@ class AddKeysModal(discord.ui.Modal):
         await interaction.followup.send(msg, ephemeral=True)
 
 
+# =====================================================================
+# DISCORD BOT CLIENT (CHAT-ONLY & LOCKED TO ALLOWED_GUILD_ID)
+# =====================================================================
+
+
 class PirateBot(discord.Client):
     def __init__(self) -> None:
         intents = discord.Intents.default()
         intents.guilds = True
         intents.messages = True
         intents.message_content = True
-        intents.voice_states = True  # Non-privileged: tracks live VC members!
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
-        self._member_cache: dict[tuple[int, int], discord.Member] = {}
-        self._vc_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         imported_1d = db.import_seed_file("1day", SEED_1DAY_PATH)
@@ -878,60 +894,83 @@ class PirateBot(discord.Client):
             print(f"[SEED] Imported {tot_1d} 1-Day key(s) and {tot_lt} Lifetime key(s) into {DB_PATH}.")
 
         self.add_dynamic_items(ClaimKeyButton)
-        await self.tree.sync()
-        print("[SYNC] Synced global slash commands.")
-        self._vc_task = asyncio.create_task(self._vc_drop_loop())
+
+        # Sync slash commands ONLY to ALLOWED_GUILD_ID and wipe global commands (blocks DMs & other servers)
+        assert ALLOWED_GUILD_ID is not None
+        guild_obj = discord.Object(id=ALLOWED_GUILD_ID)
+        self.tree.copy_global_to(guild=guild_obj)
+        try:
+            synced = await self.tree.sync(guild=guild_obj)
+            print(f"[SYNC] Synced {len(synced)} guild-only slash commands to guild {ALLOWED_GUILD_ID}.")
+        except discord.HTTPException as exc:
+            print(f"[ERROR] Could not sync commands to ALLOWED_GUILD_ID={ALLOWED_GUILD_ID}: {exc}")
+            print("        Make sure the bot is invited to that exact server ID!")
+
+        try:
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+            print("[SYNC] Cleared all global slash commands (commands cannot be used in DMs or other servers).")
+        except discord.HTTPException as exc:
+            print(f"[WARN] Could not clear global commands: {exc}")
+
+    async def _leave_unauthorized_guilds(self) -> None:
+        for guild in list(self.guilds):
+            if not is_allowed_guild(guild.id):
+                print(
+                    f"[SECURITY] Unauthorized server detected: '{guild.name}' (ID: {guild.id}, Owner ID: {guild.owner_id}). Leaving immediately!"
+                )
+                try:
+                    await guild.leave()
+                except discord.HTTPException as exc:
+                    print(f"[WARN] Failed to leave unauthorized guild {guild.id}: {exc}")
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        if not is_allowed_guild(guild.id):
+            print(
+                f"[SECURITY] Bot was invited to unauthorized server '{guild.name}' (ID: {guild.id}, Owner ID: {guild.owner_id}). Leaving immediately!"
+            )
+            try:
+                await guild.leave()
+            except discord.HTTPException as exc:
+                print(f"[WARN] Failed to leave guild {guild.id}: {exc}")
 
     async def on_ready(self) -> None:
+        await self._leave_unauthorized_guilds()
+
         stock = db.get_stock_counts()
         odds_1d = db.get_setting("odds_1day", 500)
         odds_lt = db.get_setting("odds_lifetime", 3000)
         cooldown = db.get_setting("roll_cooldown_seconds", 0)
-        vc_on = db.get_setting("vc_enabled", True)
-        vc_int = db.get_setting("vc_interval_seconds", 60)
-        vc_1d = db.get_setting("vc_odds_1day", 250)
-        vc_lt = db.get_setting("vc_odds_lifetime", 500)
-        print("=" * 58)
-        print(f"🏴‍☠️ Pirate Token Bot is ONLINE as {self.user} (ID: {self.user.id})")
-        print(f"   • Guilds Connected  : {[g.name for g in self.guilds]}")
-        print(f"   • 1-Day Key Odds    : Chat 1/{odds_1d} | VC 1/{vc_1d} | Stock: {stock['1day']['available']}/{stock['1day']['cap']}")
-        print(f"   • Lifetime Key Odds : Chat 1/{odds_lt} | VC 1/{vc_lt} | Stock: {stock['lifetime']['available']}/{stock['lifetime']['cap']}")
+
+        print("=" * 62)
+        print(f"🏴☠️ Pirate Token Bot is ONLINE as {self.user} (ID: {self.user.id})")
+        print(f"   • LOCKED Guild ID   : {ALLOWED_GUILD_ID}")
+        print(f"   • Authorized Admins : {sorted(ADMIN_USER_IDS)}")
+        print(f"   • Guilds Connected  : {[(g.name, g.id) for g in self.guilds]}")
+        print(f"   • 1-Day Key Odds    : 1/{odds_1d} | Stock: {stock['1day']['available']}/{stock['1day']['cap']}")
+        print(f"   • Lifetime Key Odds : 1/{odds_lt} | Stock: {stock['lifetime']['available']}/{stock['lifetime']['cap']}")
         print(f"   • Chat Cooldown     : {cooldown}s")
-        print(f"   • VC Drops          : {'ON' if vc_on else 'OFF'} (every {vc_int}s)")
         print(f"   • SQLite DB Path    : {DB_PATH}")
-        print("=" * 58)
+        print("=" * 62)
+
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.watching,
-                name="chat & VC for Pirate Token drops 🏴‍☠️",
+                name="chat for Pirate Token drops 🏴☠️",
             )
         )
-
-    async def _resolve_member(self, guild: discord.Guild, user_id: int) -> Optional[discord.Member]:
-        member = guild.get_member(user_id)
-        if member is not None:
-            self._member_cache[(guild.id, user_id)] = member
-            return member
-        cached = self._member_cache.get((guild.id, user_id))
-        if cached is not None:
-            return cached
-        try:
-            fetched = await guild.fetch_member(user_id)
-            self._member_cache[(guild.id, user_id)] = fetched
-            return fetched
-        except discord.HTTPException:
-            return None
 
     async def _roll_for_user(
         self,
         user: Union[discord.Member, discord.User],
         user_row: dict[str, Any],
         guild: discord.Guild,
-        source_channel: Union[discord.abc.GuildChannel, discord.Thread],
-        trigger_message: Optional[discord.Message] = None,
-        source: Literal["chat", "vc"] = "chat",
+        trigger_message: discord.Message,
     ) -> None:
-        effective_1d_odds, effective_lt_odds, _, _ = db.get_effective_odds(source=source)
+        if not is_allowed_guild(guild.id):
+            return
+
+        effective_1d_odds, effective_lt_odds, _, _ = db.get_effective_odds()
 
         # 1) Roll for LIFETIME Pirate Token first (Jackpot)
         if db.can_user_win(user_row, "lifetime") and db.has_available_key_for_user("lifetime", user.id):
@@ -940,18 +979,16 @@ class PirateBot(discord.Client):
                     tier="lifetime",
                     user_id=user.id,
                     username=str(user),
-                    channel_id=source_channel.id,
+                    channel_id=trigger_message.channel.id,
                 )
                 if claimed:
                     await self._deliver_drop(
                         guild=guild,
                         winner=user,
-                        source_channel=source_channel,
                         claimed=claimed,
                         odds_hit=effective_lt_odds,
                         user_rolls=int(user_row["total_rolls"]),
                         trigger_message=trigger_message,
-                        source=source,
                     )
                     return
 
@@ -962,75 +999,23 @@ class PirateBot(discord.Client):
                     tier="1day",
                     user_id=user.id,
                     username=str(user),
-                    channel_id=source_channel.id,
+                    channel_id=trigger_message.channel.id,
                 )
                 if claimed:
                     await self._deliver_drop(
                         guild=guild,
                         winner=user,
-                        source_channel=source_channel,
                         claimed=claimed,
                         odds_hit=effective_1d_odds,
                         user_rolls=int(user_row["total_rolls"]),
                         trigger_message=trigger_message,
-                        source=source,
                     )
                     return
 
-    async def _vc_drop_loop(self) -> None:
-        await self.wait_until_ready()
-        while not self.is_closed():
-            interval = max(15, int(db.get_setting("vc_interval_seconds", 60)))
-            await asyncio.sleep(interval)
-
-            if not bool(db.get_setting("vc_enabled", True)):
-                continue
-
-            min_members = max(1, int(db.get_setting("vc_min_members", 2)))
-            ignore_deaf = bool(db.get_setting("vc_ignore_deafened", False))
-            ignore_mute = bool(db.get_setting("vc_ignore_muted", False))
-
-            try:
-                for guild in list(self.guilds):
-                    voice_channels = list(guild.voice_channels) + list(guild.stage_channels)
-                    for vc in voice_channels:
-                        if guild.afk_channel and vc.id == guild.afk_channel.id:
-                            continue
-                        if db.is_channel_ignored(vc.id):
-                            continue
-                        if not vc.voice_states:
-                            continue
-
-                        humans_in_vc: list[tuple[discord.Member, discord.VoiceState]] = []
-                        for uid, vstate in list(vc.voice_states.items()):
-                            member = await self._resolve_member(guild, uid)
-                            if member is None or member.bot:
-                                continue
-                            humans_in_vc.append((member, vstate))
-
-                        if len(humans_in_vc) < min_members:
-                            continue
-
-                        for member, vstate in humans_in_vc:
-                            if ignore_deaf and (vstate.self_deaf or vstate.deaf):
-                                continue
-                            if ignore_mute and (vstate.self_mute or vstate.mute):
-                                continue
-
-                            user_row = db.record_vc_roll(member.id, str(member))
-                            await self._roll_for_user(
-                                user=member,
-                                user_row=user_row,
-                                guild=guild,
-                                source_channel=vc,
-                                trigger_message=None,
-                                source="vc",
-                            )
-            except Exception as exc:
-                print(f"[WARN] Error in VC drop loop: {exc}")
-
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or message.guild is None or message.webhook_id is not None:
+            return
+        if not is_allowed_guild(message.guild.id):
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
@@ -1049,56 +1034,45 @@ class PirateBot(discord.Client):
             user=message.author,
             user_row=user_row,
             guild=message.guild,
-            source_channel=message.channel,
             trigger_message=message,
-            source="chat",
         )
 
     async def _deliver_drop(
         self,
         guild: discord.Guild,
         winner: Union[discord.Member, discord.User],
-        source_channel: Union[discord.abc.GuildChannel, discord.Thread],
         claimed: dict,
         odds_hit: int,
         user_rolls: int,
-        trigger_message: Optional[discord.Message] = None,
-        source: Literal["chat", "vc"] = "chat",
+        trigger_message: discord.Message,
     ) -> None:
         tier = claimed["tier"]
         key_id = int(claimed["id"])
         key_text = claimed["key_text"]
         remaining = int(claimed["remaining"])
         is_lifetime = tier == "lifetime"
-        is_vc = source == "vc"
 
         dm_sent = False
         try:
-            dm_embed = build_private_key_embed(tier, key_text, source=source)
+            dm_embed = build_private_key_embed(tier, key_text)
             await winner.send(embed=dm_embed)
             dm_sent = True
         except (discord.Forbidden, discord.HTTPException):
             dm_sent = False
 
-        activity_phrase = (
-            f"while hanging out in <#{source_channel.id}> 🔊"
-            if is_vc
-            else f"on roll **#{user_rolls:,}**"
-        )
-
         if is_lifetime:
-            pub_title = "🏴‍☠️ MYTHIC DROP! PIRATE TOKEN FOUND! 🏴‍☠️"
-            pub_color = discord.Color.gold()
+            pub_title = "🏴☠️ MYTHIC DROP! PIRATE TOKEN FOUND! 🏴☠️"
+            pub_color = THEME_BLUE
             pub_desc = (
                 f"🎉 {winner.mention} just pulled a **LIFETIME SCRIPT KEY (Pirate Token)** "
-                f"{activity_phrase} at **`1 in {odds_hit:,}`** odds!"
+                f"on roll **#{user_rolls:,}** at **`1 in {odds_hit:,}`** odds!"
             )
         else:
             pub_title = "🗝️ TREASURE DROP! 1-DAY KEY FOUND!"
-            pub_color = discord.Color.teal()
+            pub_color = THEME_LIGHT_BLUE
             pub_desc = (
                 f"✨ {winner.mention} just unlocked a **1-Day Script Key** "
-                f"{activity_phrase} at **`1 in {odds_hit:,}`** odds!"
+                f"on roll **#{user_rolls:,}** at **`1 in {odds_hit:,}`** odds!"
             )
 
         if dm_sent:
@@ -1113,52 +1087,28 @@ class PirateBot(discord.Client):
 
         pub_embed = discord.Embed(title=pub_title, description=pub_desc, color=pub_color)
         pub_embed.set_thumbnail(url=winner.display_avatar.url)
-        pub_embed.set_footer(text="Chat or hang out in Voice Channels for a chance to unlock keys!")
+        pub_embed.set_footer(text="Chat in text channels for a chance to unlock keys!")
 
         view = discord.ui.View(timeout=None)
         view.add_item(ClaimKeyButton(key_id))
 
         sent_msg: Optional[discord.Message] = None
-        if trigger_message is not None:
+        try:
+            sent_msg = await trigger_message.reply(
+                content=winner.mention,
+                embed=pub_embed,
+                view=view,
+                mention_author=True,
+            )
+        except discord.HTTPException:
             try:
-                sent_msg = await trigger_message.reply(
+                sent_msg = await trigger_message.channel.send(
                     content=winner.mention,
                     embed=pub_embed,
                     view=view,
-                    mention_author=True,
                 )
-            except discord.HTTPException:
-                try:
-                    sent_msg = await trigger_message.channel.send(
-                        content=winner.mention,
-                        embed=pub_embed,
-                        view=view,
-                    )
-                except discord.HTTPException as exc:
-                    print(f"[WARN] Could not send public chat drop embed: {exc}")
-        else:
-            # Voice Channel drop: send to configured VC announce channel, or VC's built-in text chat, or system channel
-            targets: list[discord.abc.Messageable] = []
-            vc_ann_id = db.get_setting("vc_announce_channel_id", None)
-            if vc_ann_id:
-                ann_ch = guild.get_channel(int(vc_ann_id))
-                if isinstance(ann_ch, discord.abc.Messageable):
-                    targets.append(ann_ch)
-            if isinstance(source_channel, discord.abc.Messageable):
-                targets.append(source_channel)
-            if guild.system_channel is not None:
-                targets.append(guild.system_channel)
-            for tch in guild.text_channels:
-                if not db.is_channel_ignored(tch.id):
-                    targets.append(tch)
-                    break
-
-            for dest in targets:
-                try:
-                    sent_msg = await dest.send(content=winner.mention, embed=pub_embed, view=view)
-                    break
-                except discord.HTTPException:
-                    continue
+            except discord.HTTPException as exc:
+                print(f"[WARN] Could not send public chat drop embed: {exc}")
 
         if sent_msg is not None:
             db.attach_message_url(key_id, sent_msg.jump_url)
@@ -1172,9 +1122,8 @@ class PirateBot(discord.Client):
                     color=pub_color,
                     timestamp=discord.utils.utcnow(),
                 )
-                src_label = f"🔊 <#{source_channel.id}> (VC)" if is_vc else f"💬 <#{source_channel.id}>"
                 log_embed.add_field(name="Winner", value=f"{winner.mention} (`{winner.id}`)", inline=True)
-                log_embed.add_field(name="Source", value=src_label, inline=True)
+                log_embed.add_field(name="Channel", value=f"💬 <#{trigger_message.channel.id}>", inline=True)
                 log_embed.add_field(name="Remaining Stock", value=f"`{remaining}`", inline=True)
                 short_key = key_text if len(key_text) <= 980 else key_text[:980] + "…"
                 log_embed.add_field(name="Key Delivered", value=f"```\n{short_key}\n```", inline=False)
@@ -1193,9 +1142,26 @@ bot = PirateBot()
 async def on_app_command_error(
     interaction: discord.Interaction, error: app_commands.AppCommandError
 ) -> None:
-    print(f"[ERROR] Slash command /{interaction.command.name if interaction.command else '?'} failed:")
-    traceback.print_exception(type(error), error, error.__traceback__)
-    err_msg = f"⚠️ Command error: `{error}`"
+    cmd_name = interaction.command.name if interaction.command else "?"
+
+    if isinstance(error, app_commands.CheckFailure):
+        print(
+            f"[SECURITY] BLOCKED /{cmd_name} by {interaction.user} (ID: {interaction.user.id}) "
+            f"in guild {interaction.guild_id}"
+        )
+        await send_audit_log(
+            interaction.guild,
+            "🚨 Blocked Unauthorized Command Attempt",
+            f"User: {interaction.user.mention} (`{interaction.user}` / `{interaction.user.id}`)\n"
+            f"Command: `/{cmd_name}`\nGuild ID: `{interaction.guild_id}`",
+            color=THEME_ALERT,
+        )
+        err_msg = "⛔ You do not have permission to use this command."
+    else:
+        print(f"[ERROR] Slash command /{cmd_name} failed:")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        err_msg = "⚠️ Something went wrong while running that command."
+
     try:
         if interaction.response.is_done():
             await interaction.followup.send(err_msg, ephemeral=True)
@@ -1206,30 +1172,23 @@ async def on_app_command_error(
 
 
 # =====================================================================
-# SLASH COMMANDS (WITH INSTANT DEFER SO DISCORD NEVER TIMES OUT)
+# PUBLIC SLASH COMMANDS (LOCKED TO ALLOWED_GUILD_ID)
 # =====================================================================
 
 
 @bot.tree.command(name="pirate", description="Check Pirate Token drop odds, stock, and your roll stats")
+@app_commands.guild_only()
+@app_commands.check(require_allowed_guild)
 async def pirate_stats_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     user_stats = db.get_user_stats(interaction.user.id)
     stock = db.get_stock_counts()
-    eff_1d, eff_lt, mult, ends_at = db.get_effective_odds("chat")
-    eff_vc_1d, eff_vc_lt, _, _ = db.get_effective_odds("vc")
-
-    vc_on = bool(db.get_setting("vc_enabled", True))
-    vc_sec = int(db.get_setting("vc_interval_seconds", 60))
-
-    desc = "Chat in text channels"
-    if vc_on:
-        desc += f" or hang out in Voice Channels (**1 roll every `{vc_sec}s`**)"
-    desc += " for a random chance to pull a script key!"
+    eff_1d, eff_lt, mult, ends_at = db.get_effective_odds()
 
     embed = discord.Embed(
-        title="🏴‍☠️ Pirate Token Drop Tracker",
-        description=desc,
-        color=discord.Color.gold() if mult > 1.0 else discord.Color.blurple(),
+        title="🏴☠️ Pirate Token Drop Tracker",
+        description="Chat in text channels for a random chance to pull a script key!",
+        color=THEME_LIGHT_BLUE if mult > 1.0 else THEME_BLUE,
     )
 
     if mult > 1.0:
@@ -1240,29 +1199,25 @@ async def pirate_stats_cmd(interaction: discord.Interaction) -> None:
         )
 
     show_stock = bool(db.get_setting("show_remaining_stock_publicly", True))
-    vc_1d_line = f"\nVC Odds: **`1 in {eff_vc_1d:,}`**" if vc_on else ""
-    vc_lt_line = f"\nVC Odds: **`1 in {eff_vc_lt:,}`**" if vc_on else ""
     stock_1d_txt = f"\nStock: **`{stock['1day']['available']} / {stock['1day']['cap']}`**" if show_stock else ""
     stock_lt_txt = f"\nStock: **`{stock['lifetime']['available']} / {stock['lifetime']['cap']}`**" if show_stock else ""
 
     embed.add_field(
         name="🗝️ 1-Day Script Key",
-        value=f"Chat Odds: **`1 in {eff_1d:,}`**{vc_1d_line}{stock_1d_txt}",
+        value=f"Odds: **`1 in {eff_1d:,}`**{stock_1d_txt}",
         inline=True,
     )
     embed.add_field(
-        name="🏴‍☠️ Lifetime Pirate Token",
-        value=f"Chat Odds: **`1 in {eff_lt:,}`**{vc_lt_line}{stock_lt_txt}",
+        name="🏴☠️ Lifetime Pirate Token",
+        value=f"Odds: **`1 in {eff_lt:,}`**{stock_lt_txt}",
         inline=True,
     )
 
     tot_rolls = int(user_stats.get("total_rolls", 0))
-    vc_rolls = int(user_stats.get("vc_rolls", 0))
-    chat_rolls = max(0, tot_rolls - vc_rolls)
     embed.add_field(
         name=f"📊 {interaction.user.display_name}'s Stats",
         value=(
-            f"• Total Rolls: **`{tot_rolls:,}`** *(Chat: `{chat_rolls:,}` | VC: `{vc_rolls:,}`)*\n"
+            f"• Total Rolls: **`{tot_rolls:,}`**\n"
             f"• 1-Day Keys Won: **`{user_stats['oneday_wins']}`**\n"
             f"• Lifetime Tokens Won: **`{user_stats['lifetime_wins']}`**"
         ),
@@ -1272,12 +1227,14 @@ async def pirate_stats_cmd(interaction: discord.Interaction) -> None:
 
 
 @bot.tree.command(name="mykeys", description="Privately view any script keys you have won")
+@app_commands.guild_only()
+@app_commands.check(require_allowed_guild)
 async def mykeys_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True)
     won = db.get_user_claimed_keys(interaction.user.id)
     if not won:
         await interaction.followup.send(
-            "🏴‍☠️ You haven't pulled any keys yet — keep chatting or hanging out in VC to roll!",
+            "🏴☠️ You haven't pulled any keys yet — keep chatting to roll!",
             ephemeral=True,
         )
         return
@@ -1286,7 +1243,7 @@ async def mykeys_cmd(interaction: discord.Interaction) -> None:
     total_chars = 0
     for item in won[:15]:
         ts = int(item["claimed_at"] or 0)
-        tier_label = "🏴‍☠️ **Lifetime Key**" if item["tier"] == "lifetime" else "🗝️ **1-Day Key**"
+        tier_label = "🏴☠️ **Lifetime Key**" if item["tier"] == "lifetime" else "🗝️ **1-Day Key**"
         entry = f"{tier_label} (<t:{ts}:R>):\n```\n{item['key_text']}\n```"
         if total_chars + len(entry) + 1 > 3900:
             break
@@ -1296,13 +1253,20 @@ async def mykeys_cmd(interaction: discord.Interaction) -> None:
     embed = discord.Embed(
         title="🔒 Your Claimed Keys",
         description="\n".join(lines),
-        color=discord.Color.gold(),
+        color=THEME_BLUE,
     )
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+# =====================================================================
+# ADMIN SLASH COMMANDS (LOCKED TO ALLOWED_GUILD_ID + ADMIN_USER_IDS)
+# =====================================================================
+
+
 @bot.tree.command(name="addkeys", description="[Admin] Open a private form to paste unique 1-Day or Lifetime keys")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     tier="Which key pool to add to",
     ignore_cap="Set True to allow adding beyond the current max stock cap",
@@ -1317,9 +1281,11 @@ async def addkeys_cmd(
 
 @bot.tree.command(
     name="addsharedkey",
-    description="[Admin] Add multiple drops of the SAME key/message (e.g., 30x 1-Day or 15x Lifetime)",
+    description="[Admin] Add multiple drops of the SAME key/message",
 )
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     tier="Which key pool to load",
     key_message="The key or message to send each winner",
@@ -1334,6 +1300,12 @@ async def addsharedkey_cmd(
     await interaction.response.defer(ephemeral=True)
     added, skipped = db.add_keys(tier, [key_message] * copies, enforce_cap=True)
     stock = db.get_stock_counts()[tier]
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /addsharedkey",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"Tier: `{tier}` | Added: `{added}` | Skipped: `{skipped}`",
+    )
     msg = (
         f"✅ Loaded **{added}** drop(s) into **{format_tier_name(tier)}**!\n"
         f"📦 Available Stock: **`{stock['available']} / {stock['cap']}`**\n"
@@ -1344,34 +1316,33 @@ async def addsharedkey_cmd(
     await interaction.followup.send(msg, ephemeral=True)
 
 
-@bot.tree.command(name="stock", description="[Admin] View remaining key stock, current settings, and recent winners + keys")
+@bot.tree.command(name="stock", description="[Admin] View remaining key stock, current settings, and recent winners")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def stock_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True)
     stock = db.get_stock_counts()
     cfg = db.get_all_settings()
-    eff_1d, eff_lt, mult, ends_at = db.get_effective_odds("chat")
-    eff_vc_1d, eff_vc_lt, _, _ = db.get_effective_odds("vc")
+    eff_1d, eff_lt, mult, ends_at = db.get_effective_odds()
     recent = db.get_recent_winners(limit=10)
 
-    embed = discord.Embed(title="🛠️ Admin Pirate Token Dashboard", color=discord.Color.gold())
+    embed = discord.Embed(title="🛠️ Admin Pirate Token Dashboard", color=THEME_BLUE)
     embed.add_field(
         name="🗝️ 1-Day Pool",
         value=(
             f"• Available: **`{stock['1day']['available']} / {stock['1day']['cap']}`**\n"
             f"• Claimed: **`{stock['1day']['claimed']}`**\n"
-            f"• Chat Odds: **`1 in {eff_1d:,}`**\n"
-            f"• VC Odds: **`1 in {eff_vc_1d:,}`**"
+            f"• Chat Odds: **`1 in {eff_1d:,}`**"
         ),
         inline=True,
     )
     embed.add_field(
-        name="🏴‍☠️ Lifetime Pool",
+        name="🏴☠️ Lifetime Pool",
         value=(
             f"• Available: **`{stock['lifetime']['available']} / {stock['lifetime']['cap']}`**\n"
             f"• Claimed: **`{stock['lifetime']['claimed']}`**\n"
-            f"• Chat Odds: **`1 in {eff_lt:,}`**\n"
-            f"• VC Odds: **`1 in {eff_vc_lt:,}`**"
+            f"• Chat Odds: **`1 in {eff_lt:,}`**"
         ),
         inline=True,
     )
@@ -1387,15 +1358,8 @@ async def stock_cmd(interaction: discord.Interaction) -> None:
         ignored_str = f"{shown} (+{len(ignored) - 10} more)"
     log_ch = f"<#{cfg['log_channel_id']}>" if cfg.get("log_channel_id") else "Not set"
 
-    vc_on = bool(cfg.get("vc_enabled", True))
-    vc_sec = int(cfg.get("vc_interval_seconds", 60))
-    vc_min = int(cfg.get("vc_min_members", 2))
-    vc_ann = f" → <#{cfg['vc_announce_channel_id']}>" if cfg.get("vc_announce_channel_id") else " (in VC chat)"
-    vc_summary = f"On (every `{vc_sec}s`, min `{vc_min}` real users in VC){vc_ann}" if vc_on else "Off"
-
     rules_val = (
         f"• Chat Cooldown: **`{cfg.get('roll_cooldown_seconds', 0)}s`**\n"
-        f"• VC Drops: **{vc_summary}**\n"
         f"• 1 Lifetime Max / User: **`{cfg.get('one_lifetime_per_user', True)}`**\n"
         f"• 1-Day Win Cooldown: **`{cfg.get('oneday_user_cooldown_hours', 24)}h`**\n"
         f"• Power Hour: **{ph_status}**\n"
@@ -1409,7 +1373,7 @@ async def stock_cmd(interaction: discord.Interaction) -> None:
         used_len = 0
         footer_hint = "*Use `/winners` for full key list & `.txt` export*"
         for w in recent:
-            icon = "🏴‍☠️" if w["tier"] == "lifetime" else "🗝️"
+            icon = "🏴☠️" if w["tier"] == "lifetime" else "🗝️"
             ts = int(w["claimed_at"] or 0)
             raw_key = str(w.get("key_text", "")).replace("`", "'").replace("\n", " ").strip()
             short_key = raw_key if len(raw_key) <= 34 else raw_key[:31] + "..."
@@ -1429,9 +1393,11 @@ async def stock_cmd(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(
     name="winners",
-    description="[Admin] Privately view who got which exact key (filter by user or tier + full .txt file)",
+    description="[Admin] Privately view who got which exact key + full .txt file",
 )
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     user="Optional: view all keys won by one specific user",
     tier="Filter by All, Lifetime Pirate Token, or 1-Day Key",
@@ -1445,6 +1411,13 @@ async def winners_cmd(
     tier_filter = None if tier == "all" else tier
     uid_filter = user.id if user is not None else None
     rows = db.get_claimed_keys_filtered(tier=tier_filter, user_id=uid_filter, limit=500)
+
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /winners",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"Exported `{len(rows)}` claimed key record(s) (tier=`{tier}`, user=`{uid_filter}`).",
+    )
 
     if not rows:
         await interaction.followup.send("📭 No claimed keys match that filter yet.", ephemeral=True)
@@ -1463,7 +1436,7 @@ async def winners_cmd(
     for item in rows:
         kid = item["id"]
         is_lt = item["tier"] == "lifetime"
-        icon = "🏴‍☠️" if is_lt else "🗝️"
+        icon = "🏴☠️" if is_lt else "🗝️"
         tier_txt = "LIFETIME" if is_lt else "1-DAY"
         ts = int(item.get("claimed_at") or 0)
         utc_str = (
@@ -1495,14 +1468,14 @@ async def winners_cmd(
 
     if hidden_count > 0:
         embed_lines.append(
-            f"\n*…plus **{hidden_count}** older claimed key(s) — open **`claimed_keys.txt`** below for the complete uncut list!*"
+            f"\n*…plus **{hidden_count}** older claimed key(s) — open **`claimed_keys.txt`** below for the complete list!*"
         )
 
     title_target = f" for {user.display_name}" if user else ""
     embed = discord.Embed(
         title=f"🔑 Claimed Keys & Winners{title_target} ({len(rows)} total)",
         description="\n".join(embed_lines),
-        color=discord.Color.gold(),
+        color=THEME_BLUE,
     )
     embed.set_footer(text="Only visible to you • Full searchable list attached in claimed_keys.txt")
 
@@ -1513,9 +1486,11 @@ async def winners_cmd(
 
 @bot.tree.command(
     name="resetwins",
-    description="[Admin] Reset 1-Day cooldown & Lifetime win lock for a user (or everyone) if you revoked keys",
+    description="[Admin] Reset 1-Day cooldown & Lifetime win lock for a user (or everyone)",
 )
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     user="Member whose win lock / 24h cooldown you want to reset",
     all_users="Set True to reset win locks/cooldowns for ALL users in the server",
@@ -1535,83 +1510,32 @@ async def resetwins_cmd(
 
     if all_users:
         count = db.reset_user_wins(None)
+        await send_audit_log(
+            interaction.guild,
+            "🛠️ Admin Action: /resetwins",
+            f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\nReset win locks for ALL users (`{count}`).",
+        )
         await interaction.followup.send(
             f"✅ Reset win locks & cooldowns for **{count}** tracked user(s)! *(Past key history in `/winners` is still preserved.)*",
             ephemeral=True,
         )
     else:
         db.reset_user_wins(user.id)
+        await send_audit_log(
+            interaction.guild,
+            "🛠️ Admin Action: /resetwins",
+            f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\nReset win locks for {user.mention} (`{user.id}`).",
+        )
         await interaction.followup.send(
             f"✅ Reset Lifetime limit & 1-Day cooldown for {user.mention}! They can win keys again.",
             ephemeral=True,
         )
 
 
-@bot.tree.command(name="setvc", description="[Admin] Configure Voice Channel (VC) Pirate Token drop odds & rules")
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(
-    enabled="Enable or disable VC key drops",
-    oneday_vc_one_in="1 in N chance per VC roll for 1-Day Key (min 50, default: 250)",
-    lifetime_vc_one_in="1 in N chance per VC roll for Lifetime Key (min 50, default: 500)",
-    interval_seconds="How often each VC user gets 1 roll in seconds (default: 60)",
-    min_members="Minimum real humans required in the same VC to roll (default: 2)",
-    ignore_deafened="Skip deafened users (default: False)",
-    ignore_muted="Skip mic-muted users (default: False)",
-    announce_channel="Optional text channel (like #general) to announce VC drops in",
-)
-async def setvc_cmd(
-    interaction: discord.Interaction,
-    enabled: Optional[bool] = None,
-    oneday_vc_one_in: Optional[app_commands.Range[int, 50, 1000000]] = None,
-    lifetime_vc_one_in: Optional[app_commands.Range[int, 50, 1000000]] = None,
-    interval_seconds: Optional[app_commands.Range[int, 15, 3600]] = None,
-    min_members: Optional[app_commands.Range[int, 1, 50]] = None,
-    ignore_deafened: Optional[bool] = None,
-    ignore_muted: Optional[bool] = None,
-    announce_channel: Optional[discord.TextChannel] = None,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-    if enabled is not None:
-        db.set_setting("vc_enabled", enabled)
-    if oneday_vc_one_in is not None:
-        db.set_setting("vc_odds_1day", max(MIN_BASE_ODDS, oneday_vc_one_in))
-    if lifetime_vc_one_in is not None:
-        db.set_setting("vc_odds_lifetime", max(MIN_BASE_ODDS, lifetime_vc_one_in))
-    if interval_seconds is not None:
-        db.set_setting("vc_interval_seconds", interval_seconds)
-    if min_members is not None:
-        db.set_setting("vc_min_members", min_members)
-    if ignore_deafened is not None:
-        db.set_setting("vc_ignore_deafened", ignore_deafened)
-    if ignore_muted is not None:
-        db.set_setting("vc_ignore_muted", ignore_muted)
-    if announce_channel is not None:
-        db.set_setting("vc_announce_channel_id", announce_channel.id)
-
-    cur_on = bool(db.get_setting("vc_enabled", True))
-    cur_1d = int(db.get_setting("vc_odds_1day", 250))
-    cur_lt = int(db.get_setting("vc_odds_lifetime", 500))
-    cur_int = int(db.get_setting("vc_interval_seconds", 60))
-    cur_min = int(db.get_setting("vc_min_members", 2))
-    cur_deaf = bool(db.get_setting("vc_ignore_deafened", False))
-    cur_mute = bool(db.get_setting("vc_ignore_muted", False))
-    cur_ann = db.get_setting("vc_announce_channel_id", None)
-    ann_txt = f"<#{cur_ann}>" if cur_ann else "Voice Channel's own text chat"
-
-    await interaction.followup.send(
-        f"✅ **Voice Channel Drops Settings:**\n"
-        f"• Enabled: **`{cur_on}`**\n"
-        f"• VC Base Odds: **1-Day `1 in {cur_1d:,}`** | **Lifetime `1 in {cur_lt:,}`**\n"
-        f"• Roll Interval: **1 roll every `{cur_int}s`**\n"
-        f"• Min Humans in VC: **`{cur_min}`**\n"
-        f"• Ignore Deafened: **`{cur_deaf}`** | Ignore Muted: **`{cur_mute}`**\n"
-        f"• Drop Announcements: {ann_txt}",
-        ephemeral=True,
-    )
-
-
 @bot.tree.command(name="setodds", description="[Admin] Update Chat 1-in-N drop odds live (min 1 in 50)")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     oneday_one_in="1 in N chance in Chat for 1-Day Key (min 50, default: 500)",
     lifetime_one_in="1 in N chance in Chat for Lifetime Key (min 50, default: 3000)",
@@ -1629,6 +1553,12 @@ async def setodds_cmd(
 
     cur_1d = int(db.get_setting("odds_1day", 500))
     cur_lt = int(db.get_setting("odds_lifetime", 3000))
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /setodds",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"Chat Odds: 1-Day `1/{cur_1d}`, Lifetime `1/{cur_lt}`",
+    )
     await interaction.followup.send(
         f"✅ **Chat Base Drop Odds:**\n"
         f"• **1-Day Key:** `1 in {cur_1d:,}`\n"
@@ -1638,7 +1568,9 @@ async def setodds_cmd(
 
 
 @bot.tree.command(name="setstockcap", description="[Admin] Update max stock caps (default: 30 for 1-Day, 15 for Lifetime)")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def setstockcap_cmd(
     interaction: discord.Interaction,
     oneday_cap: app_commands.Range[int, 1, 10000],
@@ -1647,6 +1579,12 @@ async def setstockcap_cmd(
     await interaction.response.defer(ephemeral=True)
     db.set_setting("max_stock_1day", oneday_cap)
     db.set_setting("max_stock_lifetime", lifetime_cap)
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /setstockcap",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"1-Day Cap=`{oneday_cap}`, Lifetime Cap=`{lifetime_cap}`",
+    )
     await interaction.followup.send(
         f"✅ Max stock caps updated!\n"
         f"• **1-Day Max Stock:** `{oneday_cap}`\n"
@@ -1656,7 +1594,9 @@ async def setstockcap_cmd(
 
 
 @bot.tree.command(name="setcooldown", description="[Admin] Configure roll cooldown (0 = off) and 1-Day repeat win cooldown")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def setcooldown_cmd(
     interaction: discord.Interaction,
     roll_cooldown_seconds: app_commands.Range[float, 0.0, 3600.0],
@@ -1665,6 +1605,12 @@ async def setcooldown_cmd(
     await interaction.response.defer(ephemeral=True)
     db.set_setting("roll_cooldown_seconds", roll_cooldown_seconds)
     db.set_setting("oneday_user_cooldown_hours", oneday_win_cooldown_hours)
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /setcooldown",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"Roll Cooldown=`{roll_cooldown_seconds:g}s`, 1-Day Win Cooldown=`{oneday_win_cooldown_hours:g}h`",
+    )
     await interaction.followup.send(
         f"✅ Cooldowns updated!\n"
         f"• **Message Roll Cooldown:** `{roll_cooldown_seconds:g}s`\n"
@@ -1674,13 +1620,20 @@ async def setcooldown_cmd(
 
 
 @bot.tree.command(name="clearstock", description="[Admin] Remove unclaimed keys from 1-Day or Lifetime stock")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def clearstock_cmd(
     interaction: discord.Interaction,
     tier: Literal["1day", "lifetime"],
 ) -> None:
     await interaction.response.defer(ephemeral=True)
     removed = db.clear_available_keys(tier)
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /clearstock",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\nCleared `{removed}` unclaimed `{tier}` key(s).",
+    )
     await interaction.followup.send(
         f"🗑️ Cleared **{removed}** unclaimed key(s) from **{format_tier_name(tier)}**.",
         ephemeral=True,
@@ -1688,7 +1641,9 @@ async def clearstock_cmd(
 
 
 @bot.tree.command(name="powerhour", description="[Admin] Start or stop Power Hour (enter 0 or 1 to turn OFF, e.g. 2 for 2x)")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 @app_commands.describe(
     multiplier="Enter 0 or 1 to turn OFF, or 2 for 2x boosted odds (max 10x)",
     duration_minutes="How long Power Hour lasts in minutes (default: 60)",
@@ -1703,42 +1658,51 @@ async def powerhour_cmd(
     await interaction.response.defer(ephemeral=True)
     if multiplier <= 1.0:
         db.set_power_hour(1.0, 0)
-        c_1d, c_lt, _, _ = db.get_effective_odds("chat")
-        v_1d, v_lt, _, _ = db.get_effective_odds("vc")
+        c_1d, c_lt, _, _ = db.get_effective_odds()
+        await send_audit_log(
+            interaction.guild,
+            "🛠️ Admin Action: /powerhour OFF",
+            f"Admin: {interaction.user.mention} (`{interaction.user.id}`)",
+        )
         await interaction.followup.send(
             f"⏹️ **Power Hour turned OFF** — back to normal odds:\n"
-            f"• **Chat:** 1-Day `1 in {c_1d:,}` | Lifetime `1 in {c_lt:,}`\n"
-            f"• **VC:** 1-Day `1 in {v_1d:,}` | Lifetime `1 in {v_lt:,}`",
+            f"• **1-Day:** `1 in {c_1d:,}` | **Lifetime:** `1 in {c_lt:,}`",
             ephemeral=True,
         )
         return
 
     ends_at = db.set_power_hour(multiplier, duration_minutes)
-    c_1d, c_lt, _, _ = db.get_effective_odds("chat")
-    v_1d, v_lt, _, _ = db.get_effective_odds("vc")
+    c_1d, c_lt, _, _ = db.get_effective_odds()
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /powerhour ON",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\n"
+        f"Multiplier: `{multiplier:g}x` for `{duration_minutes}m` (ends <t:{int(ends_at)}:t>)",
+    )
     await interaction.followup.send(
         f"⚡ **Power Hour started (`{multiplier:g}x`)** until <t:{int(ends_at)}:t>!\n"
-        f"• **Active Chat Odds:** 1-Day `1 in {c_1d:,}` | Lifetime `1 in {c_lt:,}`\n"
-        f"• **Active VC Odds:** 1-Day `1 in {v_1d:,}` | Lifetime `1 in {v_lt:,}`",
+        f"• **Active Odds:** 1-Day `1 in {c_1d:,}` | Lifetime `1 in {c_lt:,}`",
         ephemeral=True,
     )
     if announce_here and isinstance(interaction.channel, discord.TextChannel):
         embed = discord.Embed(
-            title="⚡🏴‍☠️ PIRATE TOKEN POWER HOUR IS LIVE! 🏴‍☠️⚡",
+            title="⚡🏴☠️ PIRATE TOKEN POWER HOUR IS LIVE! 🏴☠️⚡",
             description=(
-                f"Drop chances in chat & Voice Channels are boosted by **`{multiplier:g}x`** for the next **{duration_minutes} minutes**!\n"
-                f"⏳ Ends <t:{int(ends_at)}:R> — chat or hop in VC to hunt for keys!"
+                f"Drop chances in chat are boosted by **`{multiplier:g}x`** for the next **{duration_minutes} minutes**!\n"
+                f"⏳ Ends <t:{int(ends_at)}:R> — keep chatting to hunt for keys!"
             ),
-            color=discord.Color.gold(),
+            color=THEME_LIGHT_BLUE,
         )
         await interaction.channel.send(embed=embed)
 
 
-@bot.tree.command(name="ignorechannel", description="[Admin] Toggle ignoring a Text or Voice channel so it doesn't roll keys")
+@bot.tree.command(name="ignorechannel", description="[Admin] Toggle ignoring a text channel so it doesn't roll keys")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def ignorechannel_cmd(
     interaction: discord.Interaction,
-    channel: Optional[Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel]] = None,
+    channel: Optional[discord.TextChannel] = None,
 ) -> None:
     await interaction.response.defer(ephemeral=True)
     target = channel or interaction.channel
@@ -1746,20 +1710,27 @@ async def ignorechannel_cmd(
         await interaction.followup.send("⚠️ Invalid channel.", ephemeral=True)
         return
     now_ignored = db.toggle_ignore_channel(target.id)
+    await send_audit_log(
+        interaction.guild,
+        "🛠️ Admin Action: /ignorechannel",
+        f"Admin: {interaction.user.mention} (`{interaction.user.id}`)\nChannel: <#{target.id}> -> ignored=`{now_ignored}`",
+    )
     if now_ignored:
         await interaction.followup.send(
-            f"🔇 <#{target.id}> is now **ignored** — activity there will not roll for keys.",
+            f"🔇 <#{target.id}> is now **ignored** — messages there will not roll for keys.",
             ephemeral=True,
         )
     else:
         await interaction.followup.send(
-            f"🔊 <#{target.id}> is **enabled** again — activity there can roll for keys!",
+            f"🔊 <#{target.id}> is **enabled** again — messages there can roll for keys!",
             ephemeral=True,
         )
 
 
-@bot.tree.command(name="setlogchannel", description="[Admin] Set a staff channel to log every key drop")
+@bot.tree.command(name="setlogchannel", description="[Admin] Set a staff channel to log every key drop & admin action")
+@app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
+@app_commands.check(require_bot_admin)
 async def setlogchannel_cmd(
     interaction: discord.Interaction,
     channel: Optional[discord.TextChannel] = None,
@@ -1767,12 +1738,17 @@ async def setlogchannel_cmd(
     await interaction.response.defer(ephemeral=True)
     if channel is None:
         db.set_setting("log_channel_id", None)
-        await interaction.followup.send("📋 Drop log channel disabled.", ephemeral=True)
+        await interaction.followup.send("📋 Drop & security log channel disabled.", ephemeral=True)
     else:
         db.set_setting("log_channel_id", channel.id)
         await interaction.followup.send(
-            f"📋 Drop logs will now be sent to {channel.mention}.", ephemeral=True
+            f"📋 Drop & security logs will now be sent to {channel.mention}.", ephemeral=True
         )
+
+
+# =====================================================================
+# STARTUP VALIDATION (REFUSES TO RUN UNSECURED)
+# =====================================================================
 
 
 def run_bot() -> None:
@@ -1782,12 +1758,22 @@ def run_bot() -> None:
         or os.getenv("TOKEN")
         or ""
     ).strip()
+
+    missing = []
     if not token or token == "YOUR_BOT_TOKEN_HERE":
-        print("=" * 65)
-        print("[ERROR] Missing Discord Bot Token!")
-        print("Set DISCORD_TOKEN (or BOT_TOKEN) in Bothost environment variables")
-        print("or your .env file before starting the bot.")
-        print("=" * 65)
+        missing.append("DISCORD_TOKEN (your bot token from Discord Developer Portal)")
+    if ALLOWED_GUILD_ID is None:
+        missing.append("ALLOWED_GUILD_ID (your Discord Server ID — locks bot to your server only)")
+    if not ADMIN_USER_IDS:
+        missing.append("ADMIN_USER_IDS (your Discord User ID, e.g. 123456789012345678 — only these IDs can use admin commands)")
+
+    if missing:
+        print("=" * 70)
+        print("[SECURITY STOP] Refusing to start until required Bothost env vars are set:")
+        for item in missing:
+            print(f"  - {item}")
+        print("\nAdd these in Bothost -> Settings -> Environment Variables, then restart.")
+        print("=" * 70)
         sys.exit(1)
 
     try:
@@ -1795,11 +1781,7 @@ def run_bot() -> None:
     except discord.PrivilegedIntentsRequired:
         print("=" * 70)
         print("[ERROR] 'Message Content Intent' is NOT enabled for your Discord Bot!")
-        print("Fix this in 10 seconds:")
-        print("  1. Open https://discord.com/developers/applications")
-        print("  2. Select your Application -> click 'Bot' on the left sidebar")
-        print("  3. Scroll down to 'Privileged Gateway Intents'")
-        print("  4. Turn ON 'MESSAGE CONTENT INTENT' and click Save Changes!")
+        print("Fix: Discord Developer Portal -> Bot -> Privileged Gateway Intents -> Message Content Intent ON")
         print("=" * 70)
         sys.exit(1)
 
